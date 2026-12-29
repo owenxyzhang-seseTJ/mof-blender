@@ -1,8 +1,9 @@
 """Authored molecular motion and reaction storyboards, separate from MD evidence."""
 from __future__ import annotations
 
-import copy
+from bisect import bisect_right
 from itertools import pairwise
+from math import isfinite
 
 import numpy as np
 
@@ -16,6 +17,21 @@ def _animation_settings(scene, frames, fps, provenance):
     scene["animation"] = {"frames": frames, "fps": fps,
                           "interpolation": "LINEAR", **provenance}
     scene["geometry_sha256"] = digest(scene["objects"])
+
+
+def _translate_guest(scene, guest, center, times, points, prefix, default_group):
+    points = np.asarray(points)
+    for original in guest["objects"]:
+        obj = dict(original, group=prefix + "/" + original.get("group", default_group))
+        keys = [{"frame": int(t)} for t in times]
+        for field in ("position", "start", "end"):
+            if field in obj:
+                path = (np.asarray(obj[field]) - center + points).tolist()
+                obj[field] = path[0]
+                for key, value in zip(keys, path):
+                    key[field] = value
+        obj["keyframes"] = keys
+        scene["objects"].append(obj)
 
 
 def diffusion_scene(host_scene, guest_scene, output, waypoints, frames=48, fps=12,
@@ -32,22 +48,11 @@ def diffusion_scene(host_scene, guest_scene, output, waypoints, frames=48, fps=1
     atoms = [o["position"] for o in guest["objects"] if o["type"] == "sphere"]
     if not atoms:
         raise InputError("Guest scene contains no molecular atoms")
+    if any("vertices" in obj for obj in guest["objects"]):
+        raise InputError("Use a molecular ball-stick/sticks/spacefill guest scene")
     center = np.mean(atoms, axis=0)
     times = np.linspace(1, frames, len(points)).round().astype(int)
-    for original in guest["objects"]:
-        obj = copy.deepcopy(original)
-        obj["group"] = "diffusing_guest/" + obj.get("group", "molecule")
-        obj["keyframes"] = []
-        for frame, point in zip(times, points):
-            key = {"frame": int(frame)}
-            for field in ("position", "start", "end"):
-                if field in obj:
-                    key[field] = (np.asarray(obj[field]) - center + point).tolist()
-            if "vertices" in obj:
-                raise InputError("Use a molecular ball-stick/sticks/spacefill guest scene")
-            obj["keyframes"].append(key)
-        obj.update({k: v for k, v in obj["keyframes"][0].items() if k != "frame"})
-        scene["objects"].append(obj)
+    _translate_guest(scene, guest, center, times, points, "diffusing_guest", "molecule")
     if show_path:
         for a, b in pairwise(points):
             cylinder(scene, a, b, 0.045, scene["style"]["accent"], "authored_path")
@@ -76,13 +81,17 @@ def reaction_scene(surface_scene, output, snapshots, frames=48, fps=12):
         raise InputError("Snapshot frames must increase from 1 to the final frame")
     maps = [{str(a["id"]): a for a in s["atoms"]} for s in snapshots]
     identity = {k: a["element"] for k, a in maps[0].items()}
+    coords = []
     for snap, atoms in zip(snapshots, maps):
         if len(atoms) != len(snap["atoms"]) or {k: a["element"] for k, a in atoms.items()} != identity:
             raise InputError("Atom ids and elements must remain identical across reaction snapshots")
-        for atom in atoms.values():
+        coords.append({})
+        for atom_id, atom in atoms.items():
             p = np.asarray(atom["position"], dtype=float)
-            if p.shape != (3,) or not np.isfinite(p).all():
+            xyz = p.tolist()
+            if p.shape != (3,) or not all(map(isfinite, xyz)):
                 raise InputError("Each reaction atom needs a finite xyz position")
+            coords[-1][atom_id] = xyz
     bond_sets = []
     for s in snapshots:
         pairs = set()
@@ -98,24 +107,26 @@ def reaction_scene(surface_scene, output, snapshots, frames=48, fps=12):
                atom_id=atom_id)
         scene["objects"][-1]["keyframes"] = [{"frame": frame, "position": m[atom_id]["position"]}
                                               for frame, m in zip(times, maps)]
-    for a, b in sorted(set.union(*bond_sets)):
-        cylinder(scene, maps[0][a]["position"], maps[0][b]["position"], 0.10,
-                 "#738A9C", "reaction_bonds")
-        keys = []
-        # Interpolating a rod's rotation and length between sparse snapshots does
-        # not follow its linearly moving atom endpoints. Bake endpoints per frame.
+    # Interpolate Cartesian endpoints once per atom. A rod rotating between
+    # sparse keys would otherwise leave its linearly moving atoms.
+    pairs = sorted(set.union(*bond_sets))
+    if pairs:
+        paths = {i: [] for pair in pairs for i in pair}
+        active = []
         for frame in range(1, frames + 1):
-            left = min(int(np.searchsorted(times, frame, side="right")) - 1, len(times) - 2)
+            left = min(bisect_right(times, frame) - 1, len(times) - 2)
             fraction = (frame - times[left]) / (times[left + 1] - times[left])
-            endpoints = []
-            for atom_id in (a, b):
-                start = np.asarray(maps[left][atom_id]["position"], dtype=float)
-                end = np.asarray(maps[left + 1][atom_id]["position"], dtype=float)
-                endpoints.append((start * (1 - fraction) + end * fraction).tolist())
-            bonds = bond_sets[left + 1] if fraction == 1 else bond_sets[left]
-            keys.append({"frame": frame, "start": endpoints[0], "end": endpoints[1],
-                         "visible": (a, b) in bonds})
-        scene["objects"][-1]["keyframes"] = keys
+            active.append(bond_sets[left + 1] if fraction == 1 else bond_sets[left])
+            start, end = coords[left], coords[left + 1]
+            remaining = 1 - fraction
+            for atom_id, path in paths.items():
+                path.append([x * remaining + y * fraction for x, y in zip(start[atom_id], end[atom_id])])
+        for a, b in pairs:
+            cylinder(scene, maps[0][a]["position"], maps[0][b]["position"], 0.10,
+                     "#738A9C", "reaction_bonds")
+            scene["objects"][-1]["keyframes"] = [
+                {"frame": i + 1, "start": paths[a][i], "end": paths[b][i],
+                 "visible": (a, b) in bonds} for i, bonds in enumerate(active)]
     _animation_settings(scene, frames, fps, {
         "type": "authored_reaction", "snapshots": snapshots,
         "coordinate_origin": "explicit storyboard snapshots; not a transition-state calculation",
@@ -153,25 +164,23 @@ def gate_open_scene(guest_scene, output, closed_angle=24.0, open_angle=90.0,
                            "source_cif": None, "geometry": "hinged wine-rack pore prism",
                            "frame_color": "gold", "guest_source": guest["provenance"]}
     corners, guest_centers, angles = [], [], []
+    a = np.array([edge_length, 0, 0])
+    start = np.array([-0.30 * edge_length, 0.85 * edge_length, depth * 1.7])
+    at_mouth = np.array([0, 0.12 * edge_length, depth / 2 + 1.6])
     for frame in range(1, frames + 1):
         time = (frame - 1) / (frames - 1)
         opening = np.clip((time - 0.32) / 0.43, 0, 1)
         opening = opening * opening * (3 - 2 * opening)
         angle = closed_angle + (open_angle - closed_angle) * opening
         theta = np.deg2rad(angle)
-        a = np.array([edge_length, 0, 0])
         b = np.array([edge_length * np.cos(theta), edge_length * np.sin(theta), 0])
         plane = [-a / 2 - b / 2, a / 2 - b / 2, a / 2 + b / 2, -a / 2 + b / 2]
         corners.append([p + [0, 0, z] for z in (-depth / 2, depth / 2) for p in plane])
-        start = np.array([-0.30 * edge_length, 0.85 * edge_length, depth * 1.7])
-        at_mouth = np.array([0, 0.12 * edge_length, depth / 2 + 1.6])
         if time <= 0.32:
             approach = time / 0.32
             guest_centers.append(start * (1 - approach) + at_mouth * approach)
         else:
-            entry = np.clip((time - 0.32) / 0.43, 0, 1)
-            entry = entry * entry * (3 - 2 * entry)
-            guest_centers.append(at_mouth * (1 - entry))
+            guest_centers.append(at_mouth * (1 - opening))
         angles.append(float(angle))
     gold = "#D9A344"
     for i in range(8):
@@ -185,18 +194,7 @@ def gate_open_scene(guest_scene, output, closed_angle=24.0, open_angle=90.0,
         scene["objects"][-1]["keyframes"] = [
             {"frame": f + 1, "start": c[a].tolist(), "end": c[b].tolist()}
             for f, c in enumerate(corners)]
-    for original in guest["objects"]:
-        obj = copy.deepcopy(original)
-        obj["group"] = "incoming_guest/" + obj.get("group", "atoms")
-        obj["keyframes"] = []
-        for frame, point in enumerate(guest_centers, 1):
-            key = {"frame": frame}
-            for field in ("position", "start", "end"):
-                if field in original:
-                    key[field] = (np.asarray(original[field]) - center + point).tolist()
-            obj["keyframes"].append(key)
-        obj.update({k: v for k, v in obj["keyframes"][0].items() if k != "frame"})
-        scene["objects"].append(obj)
+    _translate_guest(scene, guest, center, range(1, frames + 1), guest_centers, "incoming_guest", "atoms")
     _animation_settings(scene, frames, fps, {
         "type": "authored_gate_opening", "closed_angle_degrees": closed_angle,
         "open_angle_degrees": open_angle, "angles_by_frame": angles,

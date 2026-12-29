@@ -67,11 +67,19 @@ def sphere(scene, position, radius, color, group, **metadata):
 
 
 def cylinder(scene, start, end, radius, color, group, **metadata):
-    if np.linalg.norm(np.asarray(end) - start) < 1e-9:
+    start, end = np.asarray(start), np.asarray(end)
+    if np.linalg.norm(end - start) < 1e-9:
         return
-    scene["objects"].append({"type": "cylinder", "start": np.asarray(start).tolist(),
-                             "end": np.asarray(end).tolist(), "radius": float(radius),
+    scene["objects"].append({"type": "cylinder", "start": start.tolist(),
+                             "end": end.tolist(), "radius": float(radius),
                              "color": _color(color), "group": group, **metadata})
+
+
+def _cross3(a, b):
+    """Cross product of two individual 3-vectors in the scene-building loops."""
+    x, y, z = a
+    u, v, w = b
+    return np.array((y * w - z * v, z * u - x * w, x * v - y * u))
 
 
 def polyhedron(points):
@@ -91,7 +99,7 @@ def polyhedron(points):
     faces = []
     for triangle, equation in zip(hull.simplices, hull.equations):
         a, b, c = triangle.tolist()
-        if np.dot(np.cross(points[b] - points[a], points[c] - points[a]), equation[:3]) < 0:
+        if np.dot(_cross3(points[b] - points[a], points[c] - points[a]), equation[:3]) < 0:
             b, c = c, b
         faces.append([a, b, c])
     return points.tolist(), faces, "convex_polyhedron"
@@ -148,7 +156,7 @@ def _topology_objects(scene, graph, repeat, representation, node_scale, edge_rad
         # Only true hull ridges get outlines; triangulation diagonals are suppressed.
         face_edges = {}
         for face in faces:
-            normal = unit(np.cross(vertices[face[1]] - vertices[face[0]],
+            normal = unit(_cross3(vertices[face[1]] - vertices[face[0]],
                                    vertices[face[2]] - vertices[face[0]]))
             for a, b in zip(face, face[1:] + face[:1]):
                 face_edges.setdefault(tuple(sorted((a, b))), []).append(normal)
@@ -186,10 +194,9 @@ def _atomic_objects(scene, structure, repeat, representation, atom_scale, bond_r
         raise InputError("Nonperiodic molecules cannot be repeated as a crystal")
     atoms = {int(a["id"]): a for a in atoms if show_hydrogen or a["element"] != "H"}
     translations = {t: np.asarray(t) @ cell for t in _repeats(repeat)}
-    positions = {(i, t): np.asarray(a["position"]) + delta
-                 for i, a in atoms.items() for t, delta in translations.items()}
-    for (i, t), pos in positions.items():
-        element = atoms[i]["element"]
+    positions = {}
+    for i, atom in atoms.items():
+        element = atom["element"]
         number = atomic_numbers[element]
         radius = covalent_radii[number] * atom_scale
         if representation == "spacefill":
@@ -198,8 +205,11 @@ def _atomic_objects(scene, structure, repeat, representation, atom_scale, bond_r
                 radius = covalent_radii[number] * 1.7
         elif representation == "sticks":
             radius = bond_radius
-        sphere(scene, pos, radius, _element_color(element, scene), "atoms",
-               element=element, atom_id=i, image=list(t))
+        color = _element_color(element, scene)
+        center = np.asarray(atom["position"])
+        for t, delta in translations.items():
+            positions[i, t] = center + delta
+            sphere(scene, positions[i, t], radius, color, "atoms", element=element, atom_id=i, image=list(t))
     if representation == "spacefill":
         return
     for bond in bonds:
@@ -211,17 +221,16 @@ def _atomic_objects(scene, structure, repeat, representation, atom_scale, bond_r
             if (b, bt) not in positions:
                 continue
             p, q = positions[a, t], positions[b, bt]
-            # Preserve multiple-bond information for molecular file/SMILES input.
-            # Aromatic 1.5 bonds use one cylinder; do not draw every aromatic bond as double.
+            # Aromatic bonds have one cylinder.
             order = bond.get("order", 1)
-            count = 1 if order == 1.5 else round(order)
-            count = max(1, min(count, 3))
+            count = 1 if order == 1.5 else max(1, min(round(order), 3))
             axis = unit(q - p)
             ref = [0, 0, 1] if abs(axis[2]) < 0.9 else [0, 1, 0]
-            side = unit(np.cross(axis, ref))
+            side = unit(_cross3(axis, ref))
+            center = (p + q) / 2
             for k in range(count):
                 offset = side * (k - (count - 1) / 2) * bond_radius * 2.7
-                midpoint = (p + q) / 2 + offset
+                midpoint = center + offset
                 cylinder(scene, p + offset, midpoint, bond_radius,
                          _element_color(atoms[a]["element"], scene), "bonds")
                 cylinder(scene, midpoint, q + offset, bond_radius,
