@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 from collections import defaultdict, deque
+from heapq import heapify, heappop, heappush
 
 import numpy as np
 
@@ -17,8 +18,9 @@ def canonical(a, b, shift):
 def adjacency(edges):
     neighbors = defaultdict(list)
     for a, b, s in edges:
-        neighbors[a].append((b, np.array(s, dtype=int)))
-        neighbors[b].append((a, -np.array(s, dtype=int)))
+        shift = np.array(s, dtype=int)
+        neighbors[a].append((b, shift))
+        neighbors[b].append((a, -shift))
     return neighbors
 
 
@@ -32,37 +34,53 @@ def simplify_graph(graph, contract_linkers=True):
     edges = {e for e in edges if e[0] not in caps and e[1] not in caps}
     nodes = {k: n for k, n in nodes.items() if k not in caps}
     contracted = []
-    if contract_linkers:
-        while True:
-            neighbors = adjacency(edges)
-            removable = next((k for k in sorted(nodes)
-                              if len(neighbors[k]) == 2
-                              and all(other != k for other, _ in neighbors[k])), None)
-            if removable is None:
-                break
-            (a, sa), (b, sb) = neighbors[removable]
-            edges = {e for e in edges if removable not in e[:2]}
-            edge = canonical(a, b, sb - sa)
-            if edge != (a, a, (0, 0, 0)):
-                edges.add(edge)
-            contracted.append(removable)
-            nodes.pop(removable)
-    neighbors = adjacency(edges)
-    for k, node in nodes.items():
-        node["degree"] = len(neighbors[k])
+    # Keep the lowest-id suppression order. Only the two endpoints can change degree.
+    neighbors = defaultdict(set)
+    for a, b, shift in edges:
+        neighbors[a].add((b, shift))
+        neighbors[b].add((a, tuple(-x for x in shift)))
+    queue = [i for i, pairs in neighbors.items() if len(pairs) == 2] if contract_linkers else []
+    heapify(queue)
+    while queue:
+        i = heappop(queue)
+        pairs = neighbors.get(i, ())
+        if len(pairs) != 2 or any(j == i for j, _ in pairs):
+            continue
+        (a, sa), (b, sb) = pairs
+        for j, s in pairs:
+            neighbors[j].remove((i, tuple(-x for x in s)))
+            edges.remove(canonical(i, j, s))
+        shift = tuple(y - x for x, y in zip(sa, sb))
+        edge = canonical(a, b, shift)
+        if edge != (a, a, (0, 0, 0)):
+            edges.add(edge)
+            neighbors[a].add((b, shift))
+            neighbors[b].add((a, tuple(-x for x in shift)))
+        contracted.append(i)
+        nodes.pop(i)
+        del neighbors[i]
+        for j in {a, b}:
+            if len(neighbors[j]) == 2:
+                heappush(queue, j)
+    # Count loops twice, including a zero-translation self edge.
+    for node in nodes.values():
+        node["degree"] = 0
+    for a, b, _ in edges:
+        nodes[a]["degree"] += 1
+        nodes[b]["degree"] += 1
     return {"nodes": list(nodes.values()),
             "edges": [{"a": a, "b": b, "shift": list(s)} for a, b, s in sorted(edges)],
             "contracted_unit_ids": contracted, "removed_cap_ids": sorted(caps)}
 
 
-def periodic_dimensions(graph):
-    """Rank of closed-walk lattice translations for each quotient component."""
+def _components(graph):
+    """Traverse each quotient component once, collecting closed-walk translations."""
     edges = {canonical(e["a"], e["b"], e["shift"]) for e in graph["edges"]}
     neighbors = adjacency(edges)
     unseen = {int(n["id"]) for n in graph["nodes"]}
-    result = []
-    while unseen:
-        root = min(unseen)
+    for root in sorted(unseen):
+        if root not in unseen:
+            continue
         gauge = {root: np.zeros(3, dtype=int)}
         queue = deque([root])
         cycles = []
@@ -75,7 +93,14 @@ def periodic_dimensions(graph):
                 else:
                     gauge[b] = trial
                     queue.append(b)
-        unseen -= set(gauge)
+        unseen.difference_update(gauge)
+        yield gauge, cycles
+
+
+def periodic_dimensions(graph):
+    """Rank of closed-walk lattice translations for each quotient component."""
+    result = []
+    for gauge, cycles in _components(graph):
         rank = int(np.linalg.matrix_rank(np.array(cycles))) if cycles else 0
         result.append({"node_ids": sorted(gauge), "dimension": rank})
     return result
@@ -89,24 +114,8 @@ def unwrap_nonperiodic_axes(graph):
     identify axes along which image shifts are pure gauge, not lattice periodicity.
     """
     graph = copy.deepcopy(graph)
-    edges = {canonical(e["a"], e["b"], e["shift"]) for e in graph["edges"]}
-    neighbors = adjacency(edges)
-    remaining = {int(n["id"]) for n in graph["nodes"]}
     shifts = {}
-    while remaining:
-        root = min(remaining)
-        gauge = {root: np.zeros(3, dtype=int)}
-        queue, cycles = deque([root]), []
-        while queue:
-            a = queue.popleft()
-            for b, offset in neighbors[a]:
-                trial = gauge[a] + offset
-                if b in gauge:
-                    cycles.append(trial - gauge[b])
-                else:
-                    gauge[b] = trial
-                    queue.append(b)
-        remaining -= set(gauge)
+    for gauge, cycles in _components(graph):
         nonperiodic = ~np.any(np.asarray(cycles) != 0, axis=0) if cycles else np.ones(3, dtype=bool)
         for i, image in gauge.items():
             shifts[i] = np.where(nonperiodic, image, 0)

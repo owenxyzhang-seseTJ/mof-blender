@@ -6,6 +6,7 @@ import re
 
 import numpy as np
 
+from .graph import canonical
 from .io import InputError, source_info
 
 
@@ -64,12 +65,7 @@ def atom_payload(atoms, bond_scale=1.15):
     if not 0.8 <= bond_scale <= 1.5:
         raise InputError("bond_scale must lie between 0.8 and 1.5")
     i, j, shifts = neighbor_list("ijS", atoms, covalent_radii[atoms.numbers] * bond_scale)
-    bonds = set()
-    for a, b, shift in zip(i, j, shifts):
-        s = tuple(int(x) for x in shift)
-        forward = (int(a), int(b), s)
-        reverse = (int(b), int(a), tuple(-x for x in s))
-        bonds.add(min(forward, reverse))
+    bonds = {canonical(a, b, s) for a, b, s in zip(i, j, shifts)}
     return {
         "cell": np.asarray(atoms.cell).tolist(), "pbc": atoms.pbc.tolist(),
         "atoms": [{"id": i, "element": symbol, "position": p.tolist()}

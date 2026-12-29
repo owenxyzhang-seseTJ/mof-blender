@@ -12,9 +12,10 @@ from .io import InputError, check_kind, digest, read_json, write_json
 
 def unit(vector):
     vector = np.asarray(vector, dtype=float)
-    if vector.shape != (3,) or not np.isfinite(vector).all() or np.linalg.norm(vector) < 1e-10:
+    length = np.linalg.norm(vector) if vector.shape == (3,) else 0.0
+    if length < 1e-10 or not np.isfinite(vector).all():
         raise InputError("Direction must be a finite nonzero 3-vector")
-    return vector / np.linalg.norm(vector)
+    return vector / length
 
 
 def lattice_direction(cell, indices, kind="uvw"):

@@ -159,7 +159,7 @@ def _topology_objects(scene, graph, repeat, representation, node_scale, edge_rad
                      color, "polyhedron_outlines")
     for a, b, shift in sorted(edges):
         for t in translations:
-            bt = tuple(np.asarray(t) + shift)
+            bt = tuple(x + y for x, y in zip(t, shift))
             if (b, bt) in copies:
                 cylinder(scene, copies[a, t], copies[b, bt], edge_radius,
                          scene["style"]["edge"], "topology_edges")
@@ -171,24 +171,23 @@ def _topology_objects(scene, graph, repeat, representation, node_scale, edge_rad
 def _atomic_objects(scene, structure, repeat, representation, atom_scale, bond_radius, show_hydrogen):
     from ase.data import atomic_numbers, covalent_radii, vdw_radii
 
-    structure = copy.deepcopy(structure)
     cell = np.asarray(structure["cell"])
+    atoms, bonds = structure["atoms"], structure["bonds"]
     if any(structure["pbc"]):
-        graph = {"nodes": [{"id": a["id"], "fractional": (np.asarray(a["position"]) @ np.linalg.inv(cell)).tolist()}
-                           for a in structure["atoms"]], "edges": structure["bonds"]}
+        inverse = np.linalg.inv(cell)
+        graph = {"nodes": [{"id": a["id"], "fractional": (np.asarray(a["position"]) @ inverse).tolist()}
+                           for a in atoms], "edges": bonds}
         graph, image_changes = unwrap_nonperiodic_axes(graph)
         scene["provenance"]["atomic_display_image_changes"] = image_changes
-        for atom, node in zip(structure["atoms"], graph["nodes"]):
-            atom["position"] = (np.asarray(node["fractional"]) @ cell).tolist()
-        structure["bonds"] = graph["edges"]
-    atoms = {int(a["id"]): a for a in structure["atoms"]
-             if show_hydrogen or a["element"] != "H"}
-    if not any(structure["pbc"]) and list(repeat) != [1, 1, 1]:
+        atoms = [dict(a, position=np.asarray(node["fractional"]) @ cell)
+                 for a, node in zip(atoms, graph["nodes"])]
+        bonds = graph["edges"]
+    elif list(repeat) != [1, 1, 1]:
         raise InputError("Nonperiodic molecules cannot be repeated as a crystal")
-    cell = np.asarray(structure["cell"])
-    translations = _repeats(repeat)
-    positions = {(i, t): np.asarray(a["position"]) + np.asarray(t) @ cell
-                 for i, a in atoms.items() for t in translations}
+    atoms = {int(a["id"]): a for a in atoms if show_hydrogen or a["element"] != "H"}
+    translations = {t: np.asarray(t) @ cell for t in _repeats(repeat)}
+    positions = {(i, t): np.asarray(a["position"]) + delta
+                 for i, a in atoms.items() for t, delta in translations.items()}
     for (i, t), pos in positions.items():
         element = atoms[i]["element"]
         number = atomic_numbers[element]
@@ -203,12 +202,12 @@ def _atomic_objects(scene, structure, repeat, representation, atom_scale, bond_r
                element=element, atom_id=i, image=list(t))
     if representation == "spacefill":
         return
-    for bond in structure["bonds"]:
+    for bond in bonds:
         a, b = int(bond["a"]), int(bond["b"])
         if a not in atoms or b not in atoms:
             continue
         for t in translations:
-            bt = tuple(np.asarray(t) + bond["shift"])
+            bt = tuple(x + y for x, y in zip(t, bond["shift"]))
             if (b, bt) not in positions:
                 continue
             p, q = positions[a, t], positions[b, bt]
